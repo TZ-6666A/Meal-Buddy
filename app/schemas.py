@@ -109,7 +109,9 @@ class PreferenceCreate(BaseModel):
     def normalize_kind(cls, value: str) -> str:
         allowed = {"like", "dislike", "avoid", "allergy", "goal"}
         cleaned = value.strip().lower()
-        return cleaned if cleaned in allowed else "like"
+        if cleaned not in allowed:
+            raise ValueError("请选择有效的偏好类型")
+        return cleaned
 
     @field_validator("topic", "text")
     @classmethod
@@ -230,6 +232,7 @@ class DecisionState(BaseModel):
     draws: int = 0
     result: str = ""
     selected_dish: str = ""
+    cook_minutes: int | None = None
     alternatives: list[str] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
     finished: bool = False

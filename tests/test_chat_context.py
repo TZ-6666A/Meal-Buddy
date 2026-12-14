@@ -54,7 +54,7 @@ def test_sanitize_note_strips_injection_shaped_content():
 def test_chat_uses_history_end_to_end(client, monkeypatch):
     captured = {}
 
-    async def fake_polish(self, message, notes, history=None, earlier_summary=""):
+    async def fake_polish(self, message, notes, history=None, earlier_summary="", turn=None):
         captured["history"] = history
         return "那就来个清汤面"
 

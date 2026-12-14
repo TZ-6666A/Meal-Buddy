@@ -2,7 +2,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
@@ -76,7 +78,10 @@ from app.schemas import (
     UserRead,
 )
 from app.services import city_dishes, decision, nearby, nutrition, usage, watch
-from app.services.meal_assistant import MAX_HISTORY_MESSAGES, DietAgent, summarize_older_history
+from app.services.meal_assistant import (
+    MAX_HISTORY_MESSAGES, ChatConstraints, DietAgent, preference_constraints,
+    preference_exclusions, preference_time_budget, summarize_older_history,
+)
 from app.services import recipe_photos
 from app.services.cook_teacher import CookTeacher
 from app.rate_limit import limit_auth_calls, limit_model_calls, limit_recipe_photos
@@ -112,23 +117,18 @@ def _budget_exceeded() -> bool:
     return bool(budget) and usage.today_tokens() >= budget
 
 
+def _preference_snapshot(db: Session, user_id: int) -> tuple[ChatConstraints, list[str]]:
+    rows = [(kind, topic, note) for kind, topic, note in db.execute(
+        select(PreferenceNote.kind, PreferenceNote.topic, PreferenceNote.text)
+        .where(PreferenceNote.user_id == user_id, PreferenceNote.active.is_(True))
+        .order_by(PreferenceNote.id.desc())
+    )]
+    return preference_constraints(rows, _condition_from_notes(rows))
+
+
 def _blocked_words(db: Session, user_id: int) -> list[str]:
-    """必须从候选里排除的词：过敏 > 不吃 > 不爱吃。"""
-    rows = list(
-        db.scalars(
-            select(PreferenceNote)
-            .where(PreferenceNote.user_id == user_id)
-            .where(PreferenceNote.active.is_(True))
-            .where(PreferenceNote.kind.in_(("allergy", "avoid", "dislike")))
-            .order_by(PreferenceNote.id)
-        )
-    )
-    words: list[str] = []
-    for row in rows:
-        topic = (row.topic or "").strip()
-        if topic and topic not in words:
-            words.append(topic)
-    return words
+    constraints, _ = _preference_snapshot(db, user_id)
+    return list(constraints.blocked)
 
 
 GOAL_TO_CONDITION = {"减脂": "fitness", "增肌": "fitness", "减肥": "fitness", "健身": "fitness",
@@ -136,21 +136,12 @@ GOAL_TO_CONDITION = {"减脂": "fitness", "增肌": "fitness", "减肥": "fitnes
                      "低盐": "hypertension", "少盐": "hypertension"}
 
 
-def _goal_condition(db: Session, user_id: int) -> str:
-    """用户说过“在减脂/控糖”，即使没点模式按钮，也应该按对应模式选菜。"""
-    rows = list(
-        db.scalars(
-            select(PreferenceNote)
-            .where(PreferenceNote.user_id == user_id)
-            .where(PreferenceNote.active.is_(True))
-            .where(PreferenceNote.kind == "goal")
-            .order_by(PreferenceNote.id.desc())
-        )
-    )
-    for row in rows:
-        text = (row.topic or "") + (row.text or "")
+def _condition_from_notes(rows: list[tuple[str, str, str]]) -> str:
+    for kind, topic, note in rows:
+        if kind != "goal":
+            continue
         for word, key in GOAL_TO_CONDITION.items():
-            if word in text:
+            if word in topic or word in note:
                 return key
     return ""
 
@@ -242,17 +233,6 @@ def _persist_learned(db: Session, user_id: int, items: list[dict[str, str]]) -> 
             db.add(note)
             created.append(note)
     return created, replaced
-
-
-def _active_notes(db: Session, user_id: int) -> list[str]:
-    rows = db.scalars(
-        select(PreferenceNote)
-        .where(PreferenceNote.user_id == user_id)
-        .where(PreferenceNote.active.is_(True))
-        .order_by(PreferenceNote.id.desc())
-        .limit(20)
-    )
-    return [f"{row.kind}:{row.topic}:{row.text}" for row in rows]
 
 
 @public_router.get("/health")
@@ -595,8 +575,16 @@ async def _build_recommendation(payload: RecommendationRequest, db: Session, use
             .order_by(PantryItem.name)
         )
     )
-    notes = _active_notes(db, user_id)
-    blocked = _blocked_words(db, user_id)
+    constraints, notes = _preference_snapshot(db, user_id)
+    blocked = list(constraints.blocked)
+    # 默认用长期偏好；用户在做饭页明确选择的本轮时间可以覆盖它。
+    updates = {}
+    if constraints.max_minutes is not None and "available_minutes" not in payload.model_fields_set:
+        updates["available_minutes"] = constraints.max_minutes
+    if "condition" not in payload.model_fields_set:
+        updates["condition"] = constraints.condition
+    if updates:
+        payload = payload.model_copy(update=updates)
     db.rollback()
     try:
         explanation, recipes, source = await agent.recommend(
@@ -710,10 +698,19 @@ def list_preferences(
 def create_preference(
     payload: PreferenceCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ) -> PreferenceNote:
-    """手动加一条偏好时，也一样处理冲突：爱吃牛肉 会顶掉 不吃牛肉，反之亦然。"""
-    created, _ = _persist_learned(
-        db, user.id, [{"kind": payload.kind, "topic": payload.topic.strip(), "text": payload.text}]
-    )
+    """明确的否定表达优先于表单分类，保留原文供展示与预算解析。"""
+    kind, topic, note = payload.kind, payload.topic.strip(), payload.text
+    exclusions = preference_exclusions(kind, topic, note)
+    if exclusions:
+        kind = min((entry[0] for entry in exclusions), key=("allergy", "avoid", "dislike").index)
+        label = {"like": "爱吃", "avoid": "不吃", "dislike": "不爱吃", "allergy": "过敏", "goal": "目标"}[payload.kind]
+        if note == f"{label}{topic}" and (kind != payload.kind or topic.startswith(label)):
+            note = topic
+    elif preference_time_budget(kind, topic, note) is not None:
+        kind = "goal"
+        if payload.kind == "like" and note == f"爱吃{topic}":
+            note = topic
+    created, _ = _persist_learned(db, user.id, [{"kind": kind, "topic": topic, "text": note}])
     db.commit()
     for note in created:
         db.refresh(note)
@@ -723,8 +720,8 @@ def create_preference(
         select(PreferenceNote)
         .where(PreferenceNote.user_id == user.id)
         .where(PreferenceNote.active.is_(True))
-        .where(PreferenceNote.kind == payload.kind)
-        .where(PreferenceNote.topic == payload.topic.strip())
+        .where(PreferenceNote.kind == kind)
+        .where(PreferenceNote.topic == topic)
         .order_by(PreferenceNote.id.desc())
     )
     if existing is None:
@@ -745,7 +742,7 @@ def delete_preference(
 
 def _is_silent_memory_message(text: str) -> bool:
     """纯偏好陈述：只在说喜欢/不喜欢，没有提问，不占用聊天区。"""
-    return bool(DietAgent._rule_extract(text)) and not DietAgent._looks_like_decision_question(text)
+    return DietAgent.is_silent_memory(text)
 
 
 @router.get("/chat/history", response_model=list[ChatMessageRead])
@@ -788,9 +785,9 @@ async def chat(
 ) -> ChatReply:
     if _budget_exceeded():
         raise HTTPException(status_code=429, detail="今天的模型额度用完了，明天再来。")
-    notes = _active_notes(db, user.id)
+    constraints, notes = _preference_snapshot(db, user.id)
     history, earlier_summary = _chat_context(db, user.id)
-    reply, learned, source = await agent.chat(payload.message, notes, history, earlier_summary)
+    reply, learned, source = await agent.chat(payload.message, notes, history, earlier_summary, constraints)
     created, replaced = _persist_learned(db, user.id, learned)
     # 偏好更新只通过「我的口味」和小提示反馈，不写进对话气泡。
     if reply:
@@ -814,11 +811,11 @@ async def chat_stream(
 ) -> StreamingResponse:
     if _budget_exceeded():
         raise HTTPException(status_code=429, detail="今天的模型额度用完了，明天再来。")
-    notes = _active_notes(db, user.id)
+    constraints, notes = _preference_snapshot(db, user.id)
     history, earlier_summary = _chat_context(db, user.id)
 
     async def events():
-        async for kind, data in agent.chat_stream(payload.message, notes, history, earlier_summary):
+        async for kind, data in agent.chat_stream(payload.message, notes, history, earlier_summary, constraints):
             if kind == "delta":
                 yield _sse({"stage": "delta", "text": data})
                 continue
@@ -874,22 +871,60 @@ def _nearby_places(session: DecisionSession) -> list | None:
     return merged or None
 
 
-def _pick_choice(session: DecisionSession, blocked: list[str], drawn: list[str],
-                 recent: list[str], condition: str, feedback_weights: dict[str, int] | None = None) -> str:
+def _decision_answers(session: DecisionSession, max_minutes: int | None) -> dict[str, str]:
+    answers = dict(session.answers or {})
+    if session.mode == "cook" and max_minutes is not None:
+        selected = answers.get("time", "")
+        answers["time"] = str(min(max_minutes, int(selected)) if selected.isdigit() else max_minutes)
+    return answers
+
+
+@dataclass
+class _DecisionPool:
+    answers: dict[str, str]
+    condition: str
+    blocked: list[str]
+    recent: list[str]
+    local: dict[str, list[str]]
+    common: list[tuple[str, int]]
+    has_location_data: bool
+
+    def allows(self, name: str) -> bool:
+        return name in self.local or any(name == dish for dish, _ in self.common)
+
+    def remaining(self, drawn: list[str]) -> tuple[list[str], list[tuple[str, int]]]:
+        seen = set(drawn)
+        local = [name for name in self.local if name not in seen]
+        common = [(name, score) for name, score in self.common if name not in seen and name not in self.local]
+        return local, common
+
+    def draw(self, drawn: list[str]) -> str:
+        local, common = self.remaining(drawn)
+        if local:
+            return local[0]
+        common = [(name, score) for name, score in common if not decision.is_recent(name, self.recent)] or common
+        if not common:
+            return ""
+        return random.choice([name for name, score in common if score >= common[0][1] - 1])
+
+    def alternatives(self, drawn: list[str], limit: int = 3) -> list[str]:
+        local, common = self.remaining(drawn)
+        fresh = [name for name, _ in common if not decision.is_recent(name, self.recent)]
+        recent = [name for name, _ in common if decision.is_recent(name, self.recent)]
+        return (local + fresh + recent)[:limit]
+
+
+def _decision_pool(session: DecisionSession, db: Session, user_id: int) -> _DecisionPool:
+    constraints, _ = _preference_snapshot(db, user_id)
+    answers = _decision_answers(session, constraints.max_minutes)
+    condition = session.condition if session.condition or answers.get("_condition_explicit") else constraints.condition
+    blocked = list(constraints.blocked)
+    recent = _recent_meals(db, user_id)
+    weights = _feedback_weights(db, user_id)
     places = _nearby_places(session)
-    if places is None:
-        return decision.draw(
-            session.mode, session.answers or {}, drawn, condition, blocked, recent,
-            feedback_weights,
-        )
-    answers = session.answers or {}
-    picked = nearby.choose(
-        places, answers, blocked, drawn, source="all", condition=condition,
-        feedback_weights=feedback_weights,
-    )
-    if picked:
-        return picked["choice"]
-    return decision.draw(session.mode, answers, drawn, condition, blocked, recent, feedback_weights)
+    local = nearby.ranked_choices(places or [], answers, blocked, condition=condition, feedback_weights=weights)
+    common = decision.ranked(session.mode, answers, condition, blocked, feedback_weights=weights)
+    return _DecisionPool(answers, condition, blocked, recent, local, common, places is not None)
 
 
 def _no_match_suggestion(location_label: str, answers: dict, has_location_data: bool) -> str:
@@ -907,108 +942,53 @@ def _no_match_suggestion(location_label: str, answers: dict, has_location_data: 
     return f"{area}本地菜库和常见菜库里都没有符合{selected}的菜，可以重新选择口味、主食或分量。"
 
 
-def _state(session: DecisionSession, db: Session, user_id: int, auto_draw: bool = False) -> DecisionState:
-    """返回当前状态。auto_draw=True 时，问答一结束就自动抽一次。"""
-    total = len(decision.mode_for(session.mode).steps)
-    blocked = _blocked_words(db, user_id)
-    filter_words = decision.expand_blocked(blocked)
-    recent = _recent_meals(db, user_id)
-    feedback_weights = _feedback_weights(db, user_id)
+def _state(session: DecisionSession, db: Session, user_id: int, auto_draw: bool = False,
+           pool: _DecisionPool | None = None, draw_requested: bool = False) -> DecisionState:
+    """用同一套候选渲染当前结果，并按需抽选；读取旧会话不改历史。"""
+    pool = pool or _decision_pool(session, db, user_id)
     drawn = list(session.drawn or [])
-    location_label = str((session.answers or {}).get("_location_label") or "")
-    location_data_version = int((session.answers or {}).get("_location_data_version") or 0)
-    places = _nearby_places(session)
+    location_label = str(pool.answers.get("_location_label") or "")
+    location_data_version = int(pool.answers.get("_location_data_version") or 0)
     step = decision.next_step(session.mode, session.answers or {})
-
-    if step is None and not drawn and auto_draw:
-        choice = _pick_choice(session, filter_words, [], recent, session.condition, feedback_weights)
+    if (draw_requested and len(drawn) < MAX_DRAWS) or (auto_draw and step is None and not drawn):
+        choice = pool.draw(drawn)
         if choice:
-            drawn = [choice]
+            drawn.append(choice)
             session.drawn = drawn
+            session.finished = True
             db.commit()
             db.refresh(session)
 
-    if drawn:
-        if places is None:
-            alts = decision.alternatives(
-                session.mode, session.answers or {}, drawn, session.condition,
-                filter_words, recent, 3, drawn[-1], feedback_weights,
-            )
-            reasons = decision.explain(
-                session.mode, session.answers or {}, drawn[-1], session.condition, blocked, recent
-            )
-        else:
-            local_alts = nearby.alternatives(
-                places, session.answers or {}, filter_words, drawn, 3, source="all",
-                condition=session.condition, feedback_weights=feedback_weights,
-            )
-            common_alts = decision.alternatives(
-                session.mode, session.answers or {}, drawn, session.condition,
-                filter_words, recent, 3, drawn[-1], feedback_weights,
-            )
-            alts = list(dict.fromkeys(local_alts + common_alts))[:3]
-            picked = nearby.choose(
-                places, session.answers or {}, filter_words, drawn[:-1], source="all",
-                condition=session.condition, feedback_weights=feedback_weights,
-            )
-            if picked and picked["choice"] == drawn[-1]:
-                reasons = picked["reasons"]
-            else:
-                reasons = decision.explain(
-                    session.mode, session.answers or {}, drawn[-1], session.condition, blocked, recent
-                )
+    common = dict(session_id=session.id, mode=session.mode, step=session.step,
+                  total_steps=len(decision.mode_for(session.mode).steps), location_label=location_label,
+                  location_data_version=location_data_version, condition=pool.condition,
+                  note=_note_line(db, user_id, pool.blocked), draws=len(drawn))
+    alternatives = pool.alternatives(drawn) if len(drawn) < MAX_DRAWS else []
+    choice = drawn[-1] if drawn else ""
+    if choice and pool.allows(choice):
+        recent = pool.recent if not decision.is_recent(choice, pool.recent) else []
+        reasons = pool.local.get(choice) or decision.explain(
+            session.mode, pool.answers, choice, pool.condition, pool.blocked, recent,
+        )
         return DecisionState(
-            session_id=session.id,
-            mode=session.mode,
-            step=session.step,
-            total_steps=total,
-            location_label=location_label,
-            location_data_version=location_data_version,
-            condition=session.condition,
-            question="",
-            options=[],
-            can_draw=len(drawn) < MAX_DRAWS,
-            draws=len(drawn),
-            result=decision.result_line(
-                session.mode, session.answers or {}, drawn[-1], session.condition, blocked
-            ),
-            selected_dish=str(drawn[-1]),
-            alternatives=alts,
-            reasons=reasons,
-            finished=True,
-            note=_note_line(db, user_id, blocked),
-            suggestion=decision.exhausted_hint(len(drawn), drawn[-1]),
+            **common, can_draw=bool(alternatives), finished=True,
+            result=decision.result_line(session.mode, pool.answers, choice, pool.condition, pool.blocked),
+            selected_dish=choice, alternatives=alternatives, reasons=reasons,
+            cook_minutes=next((minutes for name, _, minutes, _ in decision.COOK_DISHES if name == choice), None)
+            if session.mode == "cook" else None,
+            suggestion="" if alternatives else "当前条件下没有更多推荐，可以重新选择条件再试。",
         )
 
-    if step is None:
-        return DecisionState(
-            session_id=session.id,
-            mode=session.mode,
-            step=session.step,
-            total_steps=total,
-            location_label=location_label,
-            location_data_version=location_data_version,
-            condition=session.condition,
-            can_draw=False,
-            result="",
-            finished=True,
-            note=_note_line(db, user_id, blocked),
-            suggestion=_no_match_suggestion(location_label, session.answers or {}, places is not None),
-        )
+    if drawn or step is None or draw_requested:
+        suggestion = _no_match_suggestion(location_label, pool.answers, pool.has_location_data)
+        if drawn:
+            suggestion = "上一道菜已不符合当前条件。" + ("可以换一道。" if alternatives else suggestion)
+        return DecisionState(**common, can_draw=bool(alternatives), finished=True, suggestion=suggestion)
 
     return DecisionState(
-        session_id=session.id,
-        mode=session.mode,
-        step=session.step,
-        total_steps=total,
-        location_label=location_label,
-        location_data_version=location_data_version,
-        condition=session.condition,
-        question=step.question,
+        **common, question=step.question,
         options=[DecisionOption(id=key, label=label, hint=hint) for key, label, hint in step.options],
         can_draw=True,
-        note=_note_line(db, user_id, blocked),
-        suggestion="",
     )
 
 
@@ -1030,15 +1010,14 @@ def read_decision(
 @router.post("/decisions", response_model=DecisionState)
 def start_decision(
     mode: str = "takeout",
-    condition: str = "",
+    condition: str | None = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DecisionState:
     if mode not in ("takeout", "cook"):
         raise HTTPException(status_code=422, detail="不支持的模式")
-    if not condition:
-        condition = _goal_condition(db, user.id)
-    session = DecisionSession(user_id=user.id, mode=mode, condition=condition, answers={}, drawn=[], step=0)
+    answers = {"_condition_explicit": "1"} if condition is not None else {}
+    session = DecisionSession(user_id=user.id, mode=mode, condition=condition or "", answers=answers, drawn=[], step=0)
     db.add(session)
     db.commit()
     db.refresh(session)
@@ -1142,7 +1121,7 @@ def answer_decision(
     answers = dict(session.answers or {})
     answers[step.key] = option
     session.answers = answers
-    session.step = len(answers)
+    session.step = sum(step.key in answers for step in decision.mode_for(session.mode).steps)
     db.commit()
     db.refresh(session)
     return _state(session, db, user.id, auto_draw=True)
@@ -1207,37 +1186,21 @@ def pick_alternative(
 ) -> DecisionState:
     """用户点了备选，直接把它变成这一轮的结果。"""
     session = _owned_session(db, user, session_id)
-    blocked = decision.expand_blocked(_blocked_words(db, user.id))
-    if decision.is_blocked(choice, blocked):
-        raise HTTPException(status_code=422, detail="这个和你的忌口冲突")
+    pool = _decision_pool(session, db, user.id)
     drawn = list(session.drawn or [])
-    if len(drawn) >= MAX_DRAWS:
-        return _state(session, db, user.id)
-    drawn.append(choice)
-    session.drawn = drawn
+    if (not drawn or not pool.allows(drawn[-1]) or len(drawn) >= MAX_DRAWS
+            or choice not in pool.alternatives(drawn)):
+        raise HTTPException(status_code=422, detail="这个备选已不可用，请刷新推荐后再试。")
+    session.drawn = [*drawn, choice]
     session.finished = True
     db.commit()
     db.refresh(session)
-    return _state(session, db, user.id)
+    return _state(session, db, user.id, pool=pool)
 
 
 def _redraw(session_id: int, user: User, db: Session) -> DecisionState:
     session = _owned_session(db, user, session_id)
-    drawn = list(session.drawn or [])
-    if len(drawn) >= MAX_DRAWS:
-        return _state(session, db, user.id)
-    choice = _pick_choice(
-        session, decision.expand_blocked(_blocked_words(db, user.id)), drawn,
-        _recent_meals(db, user.id), session.condition, _feedback_weights(db, user.id)
-    )
-    if not choice:
-        return _state(session, db, user.id)
-    drawn.append(choice)
-    session.drawn = drawn
-    session.finished = True
-    db.commit()
-    db.refresh(session)
-    return _state(session, db, user.id)
+    return _state(session, db, user.id, draw_requested=True)
 
 
 @admin_router.get("/usage")

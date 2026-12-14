@@ -540,6 +540,9 @@
   .result-card b{font-size:var(--fs-title);color:var(--brand);font-weight:700}
   .turn{font-size:var(--fs-micro);color:var(--faint);font-variant-numeric:tabular-nums}
   .result-text{margin:0}
+  .decision-dish{margin:0 0 4px;color:var(--ink);font-size:clamp(22px,4vw,30px);line-height:1.25}
+  .decision-actions{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:var(--s2);margin-top:var(--s2)}
+  .decision-actions button{margin:0;min-height:44px}
   .why{display:flex;flex-wrap:wrap;gap:5px;margin-top:var(--s3)}
   .why-item{padding:3px 8px;border-radius:var(--r-pill);background:var(--surface);color:var(--ink-soft);
     font-size:var(--fs-micro);opacity:.9}
@@ -1255,7 +1258,7 @@
       <button class="send" type="submit" aria-label="发送">↑</button>
     </form>
     <div class="quick-say" id="quick-say">
-      <button type="button" data-say="随便吃点，你替我决定">替我决定</button>
+      <button type="button" id="quick-decide">替我决定</button>
       <button type="button" data-say="想吃点辣的">想吃辣</button>
       <button type="button" data-say="二十分钟能做完的">20 分钟</button>
       <button type="button" data-say="清淡一点，少油">清淡少油</button>
@@ -1285,6 +1288,7 @@
         <input id="city-input" type="text" maxlength="20" placeholder="输入城市，例如：西安" autocomplete="off">
         <button type="submit">按这个城市推荐</button>
       </form>
+      <p class="result-tip" id="decision-status" role="status" hidden></p>
       <div class="qbox" id="qbox"></div>
       <div class="result-box" id="decide-result"></div>
     </section>
@@ -1298,6 +1302,7 @@
       <div class="chips" id="quick"></div>
       <div class="row">
         <span class="row-label">最多用时</span>
+        <button class="time" id="preferred-time" type="button" aria-pressed="true">按偏好</button>
         <div class="times" id="times"></div>
         <button class="time" id="custom-time" type="button">自定义</button>
       </div>
@@ -1384,17 +1389,18 @@
     <h2>我的口味</h2>
     <button class="pd-close" id="prefs-close" type="button" aria-label="关闭">×</button>
   </div>
-  <p class="pd-sub">说一句「我爱吃土豆」「花生过敏」，会自动记在这里，配菜时避开。</p>
+  <p class="pd-sub">先选类型再添加。例如，选「不吃」填「辣」，或输入「不吃辣、最好 20 分钟内」。只记做饭用时的话，选「目标」。</p>
   <div class="pd-body" id="prefs-body"></div>
   <form class="pd-add" id="prefs-add">
-    <select id="prefs-kind" aria-label="类型">
+    <select id="prefs-kind" aria-label="类型" required>
+      <option value="" disabled selected>选类型</option>
       <option value="like">爱吃</option>
       <option value="dislike">不爱吃</option>
       <option value="avoid">不吃</option>
       <option value="allergy">过敏</option>
       <option value="goal">目标</option>
     </select>
-    <input id="prefs-input" placeholder="土豆 / 花生 / 少油" maxlength="30" aria-label="口味内容">
+    <input id="prefs-input" placeholder="辣 / 花生 / 最好 20 分钟内" maxlength="30" aria-label="口味内容" required>
     <button type="submit">加</button>
   </form>
   <div class="pd-foot">
@@ -1820,7 +1826,8 @@
 
   let hours = 0, minutes = 30, weekOffset = 0, weekMeals = [];
   let selectedDay = dateKey(new Date()), selectedType = '晚餐';
-  let cond = '', session = null, busy = false;
+  let cond = '', explicitCond = null, session = null, busy = false;
+  let decisionInit = null, decisionBusy = false;
   const COND_LABEL = { '': '常规模式', fitness: '健身模式', diabetes: '控糖模式', hypertension: '低盐模式' };
   const MODE_LABEL = { idle: '待机', thinking: '想一想', speaking: '说话', cooking: '陪你做饭', celebrating: '开饭啦' };
   let cooking = null, cookingTimer = null;
@@ -1881,6 +1888,7 @@
     el.className = isError ? 'status error' : 'status';
   };
   const totalMinutes = () => Math.min(240, Math.max(5, hours * 60 + minutes));
+  let usePreferredTime = true;
 
   // 问候和日期统一按北京时间（Asia/Shanghai）判断，不受浏览器/系统本地时区影响。
   const BEIJING_TZ = 'Asia/Shanghai';
@@ -2051,7 +2059,7 @@
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kind, topic, text: `${KIND_LABEL[kind]}${topic}` })
     });
-    if (res.ok) { $('prefs-input').value = ''; await loadPrefs(); }
+    if (res.ok) { e.target.reset(); await loadPrefs(); }
     else flashToast('这条没存上，换个说法试试');
   });
 
@@ -2090,6 +2098,7 @@
     if (!message || busy) return;
     input.value = '';
     const said = showSaid(message);
+    let replyWrap = null, final = null;
     busy = true; setMascot('thinking');
     try {
       const res = await apiFetch(`${api}/chat/stream`, {
@@ -2103,7 +2112,7 @@
       if (!res.body) throw new Error('没连上，稍后再试');
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = '', replyWrap = null, replyBody = null, final = null;
+      let buffer = '', replyBody = null;
       const ensureBubble = () => {
         if (replyWrap) return;
         replyWrap = document.createElement('div');
@@ -2115,7 +2124,7 @@
         $('talk').appendChild(replyWrap);
         trimTalk();
       };
-      while (true) {
+      while (!final) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
@@ -2129,8 +2138,10 @@
           if (evt.stage === 'delta' && evt.text) {
             ensureBubble();
             replyBody.textContent += evt.text;
-          } else if (evt.stage === 'done') final = evt;
-          else if (evt.stage === 'error') throw new Error(evt.message || '对话服务出错');
+          } else if (evt.stage === 'done') {
+            final = evt;
+            break;
+          } else if (evt.stage === 'error') throw new Error(evt.message || '对话服务出错');
         }
       }
       if (!final) throw new Error('没连上，稍后再试');
@@ -2152,6 +2163,7 @@
         flashToast(final.replaced && final.replaced.length ? '已更新我的口味' : '已记入我的口味');
       }
     } catch (err) {
+      if (!final) replyWrap?.remove();
       showReply(err.message || '没连上，稍后再试');
     } finally {
       busy = false;
@@ -2160,52 +2172,108 @@
   });
 
   /* ---------- 决策 ---------- */
-  async function startDecision(mode) {
-    session = null; $('decide-result').innerHTML = '';
-    try {
-      const res = await apiFetch(
-        `${api}/decisions?mode=${mode}&condition=${encodeURIComponent(cond)}`,
-        { method: 'POST' },
-        false,
-        10000
-      );
-      if (!res.ok) throw new Error('start failed');
-      session = await res.json();
-      if (session.condition && session.condition !== cond) {
-        cond = session.condition;
-        syncCondRow();
-        refreshGreeting();
+  function decisionStatus(message = '') {
+    const status = $('decision-status');
+    status.textContent = message;
+    status.hidden = !message;
+  }
+
+  async function decisionRequest(path, options) {
+    const res = await apiFetch(`${api}/decisions${path}`, options, false, 10000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '暂时连不上，稍后再试');
+    return data;
+  }
+
+  async function createDecision(mode) {
+    const params = new URLSearchParams({ mode });
+    if (explicitCond !== null) params.set('condition', explicitCond);
+    applySession(await decisionRequest(`?${params}`, { method: 'POST' }));
+  }
+
+  function setDecisionBusy(value) {
+    decisionBusy = value;
+    $('quick-decide').disabled = value;
+    $('panel-decide').setAttribute('aria-busy', String(value));
+    $('panel-decide').querySelectorAll('button').forEach(button => {
+      if (value && !button.disabled) {
+        button.disabled = true;
+        button.dataset.decisionBusy = 'true';
+      } else if (!value && button.dataset.decisionBusy) {
+        button.disabled = false;
+        delete button.dataset.decisionBusy;
       }
-      renderDecision();
-      rememberDecision();
-      const geoAttached = await attachSavedGeo();
-      if (mode === 'takeout' && !geoAttached) await tryIpLocation();
-    } catch (e) {
-      $('qbox').innerHTML = '<p class="q">暂时连不上，稍后再试</p>'
-        + '<button class="ghost-btn" id="retry-start" type="button">重新连接</button>';
-      $('retry-start').onclick = () => startDecision(mode);
+    });
+  }
+
+  async function runDecision(task, message) {
+    if (decisionBusy) return false;
+    setDecisionBusy(true);
+    decisionStatus(message);
+    try {
+      await task();
+      decisionStatus();
+      return true;
+    } catch (error) {
+      decisionStatus(error.message || '暂时连不上，稍后再试');
+      return false;
+    } finally {
+      setDecisionBusy(false);
     }
   }
 
-  async function tryIpLocation() {
-    try {
-      const res = await apiFetch(`${api}/location/ip`);
-      const data = await res.json();
-      if (!res.ok || !data.city) return false;
-      const cityRes = await apiFetch(`${api}/decisions/${session.session_id}/city`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ city: data.city })
-      });
-      if (!cityRes.ok) return false;
-      const updated = await cityRes.json();
-      applySession(updated);
-      $('use-nearby').style.display = 'none';
-      $('nearby-status').textContent = `当前位置：${updated.location_label}`;
+  async function startDecision(mode, { locate = true } = {}) {
+    const ok = await runDecision(() => createDecision(mode), '正在准备推荐…');
+    if (ok && locate && mode === 'takeout') await locateDecision(session);
+    return ok;
+  }
+
+  function ensureDecision() {
+    if (decisionInit) return decisionInit;
+    if (session) return Promise.resolve(true);
+    decisionInit = (async () => {
+      const saved = sessionStorage.getItem('fandazi-decision');
+      if (saved && await resumeDecision(saved)) return true;
+      await createDecision('takeout');
       return true;
+    })().finally(() => { decisionInit = null; });
+    return decisionInit;
+  }
+
+  async function locateDecision(target) {
+    if (!target || target.mode !== 'takeout' || target.location_label || decisionBusy) return;
+    if (!await attachSavedGeo(target, { automatic: true })) await tryIpLocation(target);
+  }
+
+  async function tryIpLocation(target) {
+    if (decisionBusy || session !== target) return false;
+    try {
+      const res = await apiFetch(`${api}/location/ip`, {}, false, 3000);
+      const data = await res.json();
+      if (!res.ok || !data.city || session !== target || decisionBusy) return false;
+      return updateDecisionLocation(target, '/city', { city: data.city });
     } catch (e) {
       return false;
     }
+  }
+
+  function updateDecisionLocation(target, path, body, silent = false) {
+    if (!target || target !== session) return Promise.resolve(false);
+    const wasBusy = decisionBusy;
+    if (wasBusy) return Promise.resolve(false);
+    // 网络定位的后台请求不能覆盖已经换过的会话或正在展示的快速结果。
+    setDecisionBusy(true);
+    return decisionRequest(`/${target.session_id}${path}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }).then(updated => {
+      applySession(updated);
+      $('use-nearby').style.display = 'none';
+      hideCityForm();
+      return true;
+    }).catch(error => {
+      if (!silent) showNearbyRetry(error.message || '位置暂时没查到，仍可按你的选择推荐常见菜');
+      return false;
+    }).finally(() => setDecisionBusy(false));
   }
   function showNearbyRetry(message) {
     $('nearby-status').innerHTML = `${escapeHtml(message)} <button type="button" class="retry-link" id="retry-nearby">再试一次</button>`;
@@ -2222,20 +2290,13 @@
   }
 
   async function applyCity(city) {
-    if (!session) await startDecision('takeout');
-    if (!session) return false;
-    const res = await apiFetch(`${api}/decisions/${session.session_id}/city`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ city })
-    });
-    if (!res.ok) return false;
-    const updated = await res.json();
-    applySession(updated);
-    $('use-nearby').style.display = 'none';
-    hideCityForm();
-    $('nearby-status').textContent = `当前位置：${updated.location_label}`;
-    return true;
+    if (decisionBusy) return false;
+    try {
+      await ensureDecision();
+      return await updateDecisionLocation(session, '/city', { city });
+    } catch (e) {
+      return false;
+    }
   }
 
   $('city-form').onsubmit = async event => {
@@ -2255,28 +2316,13 @@
     $('use-nearby').click();
   }
 
-  async function attachSavedGeo() {
+  async function attachSavedGeo(target = session, { automatic = false } = {}) {
     const raw = sessionStorage.getItem('fandazi-geo');
-    if (!raw || !session) return false;
+    if (!raw || !target || target.mode !== 'takeout') return false;
     let geo;
     try { geo = JSON.parse(raw); } catch (e) { return false; }
     if (typeof geo.lat !== 'number' || typeof geo.lng !== 'number') return false;
-    try {
-      const res = await apiFetch(`${api}/decisions/${session.session_id}/location`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lat: geo.lat, lng: geo.lng })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showNearbyRetry(data.detail || '位置暂时没查到，仍可按你的选择推荐常见菜');
-        return false;
-      }
-      applySession(data);
-      return true;
-    } catch (e) {
-      showNearbyRetry('位置暂时没查到，仍可按你的选择推荐常见菜');
-      return false;
-    }
+    return updateDecisionLocation(target, '/location', { lat: geo.lat, lng: geo.lng }, automatic);
   }
 
   $('use-nearby').onclick = () => {
@@ -2296,8 +2342,12 @@
         lat: pos.coords.latitude, lng: pos.coords.longitude
       }));
       $('nearby-status').textContent = '正在查找所在地区…';
-      if (!session) await startDecision('takeout');
-      else await attachSavedGeo();
+      try {
+        await ensureDecision();
+        await attachSavedGeo();
+      } catch (error) {
+        showNearbyRetry(error.message || '暂时无法按位置推荐');
+      }
       if ($('nearby-status').textContent === '正在查找所在地区…') {
         $('nearby-status').textContent = '问完后优先推荐本地菜';
       }
@@ -2320,32 +2370,29 @@
     if (session.location_label) {
       $('nearby-status').textContent = `当前位置：${session.location_label}`;
     }
-    if (session.condition && session.condition !== cond) {
-      cond = session.condition;
+    if (session.condition !== cond) {
+      cond = session.condition || '';
       syncCondRow();
       refreshGreeting();
     }
+    $('use-nearby').style.display = session.mode === 'takeout' && !session.location_label ? '' : 'none';
+    if (!session.location_label) $('nearby-status').textContent = '';
     renderDecision();
+    if (decisionBusy) setDecisionBusy(true);
     rememberDecision();
   }
 
   async function resumeDecision(id) {
-    try {
-      const res = await apiFetch(`${api}/decisions/${id}`);
-      if (!res.ok) {
-        // 会话不存在（比如同一标签页换了账号登录）：清掉旧引用，重新开始
-        sessionStorage.removeItem('fandazi-decision');
-        return false;
-      }
-      const next = await res.json();
-      applySession(next);
-      if (next.mode === 'takeout' && next.location_data_version < 4 && sessionStorage.getItem('fandazi-geo')) {
-        await attachSavedGeo();
-      }
-      return true;
-    } catch (e) {
+    const res = await apiFetch(`${api}/decisions/${id}`, {}, false, 10000);
+    if (res.status === 404) {
+      // 换账号或记录已清理；网络错误不当成会话不存在。
+      sessionStorage.removeItem('fandazi-decision');
+      if (session?.session_id === id) session = null;
       return false;
     }
+    if (!res.ok) throw new Error('暂时无法读取推荐，稍后再试');
+    applySession(await res.json());
+    return true;
   }
 
   function renderDecision() {
@@ -2356,7 +2403,6 @@
     result.innerHTML = '';
 
     if (session.result) {
-      const stepText = `抽了 ${session.draws} 次`;
       const alts = (session.alternatives || []).filter(n => n);
       const altBlock = alts.length
         ? `<div class="alt-wrap"><div class="alt-title">不合适的话，这几个也符合</div>` +
@@ -2364,8 +2410,8 @@
           `</div>`
         : '';
       const tip = session.suggestion ? `<div class="result-tip">${escapeHtml(session.suggestion)}</div>` : '';
-      const feedback = `<button class="cta" id="feedback-accept" type="button">这次就吃这个</button>` +
-        (session.can_draw ? `<button class="ghost-btn" id="feedback-reject" type="button">这次不想吃，换一个</button>` : '');
+      const feedback = `<div class="decision-actions"><button class="cta" id="feedback-accept" type="button">就吃这个</button>` +
+        (session.can_draw ? `<button class="ghost-btn" id="feedback-reject" type="button">换一个</button>` : '') + '</div>';
       const watchChoice = `<div class="watch-after-meal" id="watch-after-meal" hidden>` +
         `<button class="watch-enter" id="watch-after-meal-open" type="button">选择下饭剧，准备开吃` +
         `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></button></div>`;
@@ -2374,25 +2420,34 @@
       const reasonWrap = reasons.length
         ? `<div class="why">` + reasons.map(r => `<span class="why-item">${escapeHtml(r)}</span>`).join('') + `</div>`
         : '';
-      const dishMatch = session.mode === 'takeout' ? (session.result || '').match(/「(.+?)」/) : null;
-      const takeoutJump = dishMatch
-        ? `<div class="takeout-row"><span class="takeout-label">直接去点：</span>`
-          + `<a class="takeout-btn" href="https://h5.ele.me/search/?keyword=${encodeURIComponent(dishMatch[1])}" target="_blank" rel="noopener noreferrer">饿了么搜「${escapeHtml(dishMatch[1])}」</a>`
-          + `<a class="takeout-btn" href="https://h5.waimai.meituan.com/waimai/mindex/search?searchKeyword=${encodeURIComponent(dishMatch[1])}" target="_blank" rel="noopener noreferrer">美团搜「${escapeHtml(dishMatch[1])}」</a></div>`
+      const dish = session.selected_dish;
+      const cookTime = session.cook_minutes ? `<p class="result-text">预计 ${escapeHtml(session.cook_minutes)} 分钟</p>` : '';
+      const takeoutJump = session.mode === 'takeout' && dish
+        ? `<p class="result-tip">有过敏或严格忌口时，请先向商家核实配料和交叉接触。</p>`
+          + `<div class="takeout-row"><span class="takeout-label">直接去点：</span>`
+          + `<a class="takeout-btn" href="https://h5.ele.me/search/?keyword=${encodeURIComponent(dish)}" target="_blank" rel="noopener noreferrer">饿了么搜索</a>`
+          + `<a class="takeout-btn" href="https://h5.waimai.meituan.com/waimai/mindex/search?searchKeyword=${encodeURIComponent(dish)}" target="_blank" rel="noopener noreferrer">美团搜索</a></div>`
         : '';
       result.innerHTML =
-        `<div class="result-card"><div class="result-top"><b>小饭推荐</b><span class="turn">${stepText}</span></div>` +
-        `<p class="result-text">${escapeHtml(session.result)}</p>` +
-        `<div class="dish-photo decision-photo" hidden><img alt="" loading="lazy"><small class="dish-photo-credit" hidden></small></div>${reasonWrap}</div>` + altBlock + takeoutJump + feedback + watchChoice + restart + tip;
+        `<div class="result-card"><div class="result-top"><b>${session.mode === 'cook' ? '下厨推荐' : '外卖推荐'}</b><span class="turn">第 ${session.draws} 道</span></div>` +
+        `<h3 class="decision-dish">${escapeHtml(dish)}</h3>${cookTime}<p class="result-text">${escapeHtml(session.result)}</p>${reasonWrap}</div>` +
+        feedback + watchChoice + `<div class="dish-photo decision-photo" hidden><img alt="" loading="lazy"><small class="dish-photo-credit" hidden></small></div>` + altBlock + takeoutJump + restart + tip;
       loadDishPhoto(session.selected_dish, result.querySelector('.decision-photo'),
         result.querySelector('.decision-photo img'), result.querySelector('.decision-photo .dish-photo-credit'));
       $('feedback-accept').onclick = async () => {
-        if (!await submitFeedback('accept')) return;
+        if (decisionBusy) return;
+        const button = $('feedback-accept');
+        const ok = await runDecision(async () => {
+          if (!await submitFeedback('accept')) throw new Error('推荐没记上，稍后再试');
+        }, '正在确认…');
+        if (!ok) return;
+        button.disabled = true;
+        button.textContent = '已选这道';
         $('watch-after-meal').hidden = false;
         $('watch-after-meal-open').onclick = openWatchRoom;
       };
-      if (session.can_draw) $('feedback-reject').onclick = () => drawAgain();
-      $('restart').onclick = () => startDecision(session.mode === 'cook' ? 'cook' : 'takeout');
+      if (session.can_draw) $('feedback-reject').onclick = drawAgain;
+      $('restart').onclick = () => startDecision(session.mode);
       result.querySelectorAll('.alt').forEach(b => b.onclick = () => pickAlt(b.dataset.name));
       return;
     }
@@ -2414,8 +2469,10 @@
     if (session.finished) {
       const message = session.suggestion || '按你的条件没找到合适的，换个口味或模式试试。';
       box.innerHTML = `<p class="q">${escapeHtml(message)}</p>` +
+        (session.can_draw ? '<button class="cta" id="replace-old-decision" type="button">换一个</button>' : '') +
         `<button class="ghost-btn" id="restart-empty" type="button">重新选择条件</button>`;
-      $('restart-empty').onclick = () => startDecision(session.mode === 'cook' ? 'cook' : 'takeout');
+      if (session.can_draw) $('replace-old-decision').onclick = drawAgain;
+      $('restart-empty').onclick = () => startDecision(session.mode);
       return;
     }
 
@@ -2423,13 +2480,11 @@
   }
 
   async function submitFeedback(action, preference = null) {
-    if (!session) return false;
-    const match = String(session.result || '').match(/「([^」]+)」/);
-    if (!match) { flashToast('没识别出这道菜，稍后再试'); return false; }
+    if (!session?.selected_dish) return false;
     try {
       const res = await apiFetch(`${api}/decisions/${session.session_id}/feedback`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dish_name: match[1], action, preference })
+        body: JSON.stringify({ dish_name: session.selected_dish, action, preference })
       });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -2455,34 +2510,48 @@
 
   async function pickAlt(name) {
     if (!session) return;
-    busy = true;
-    setMascot('thinking');
-    try {
-      const res = await apiFetch(`${api}/decisions/${session.session_id}/pick?choice=${encodeURIComponent(name)}`, { method: 'POST' });
-      if (!res.ok) return;
-      session = await res.json();
-      renderDecision();
-      $('decide-result').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    } finally {
-      busy = false;
-      setMascot('idle');
-    }
+    const ok = await runDecision(async () => {
+      applySession(await decisionRequest(`/${session.session_id}/pick?choice=${encodeURIComponent(name)}`, { method: 'POST' }));
+    }, '正在切换推荐…');
+    if (ok) scrollToDecision();
   }
 
   async function answer(option) {
     if (!session) return;
-    const res = await apiFetch(`${api}/decisions/${session.session_id}/answer?option=${option}`, { method: 'POST' });
-    if (!res.ok) return;
-    session = await res.json();
-    renderDecision();
-    if (session.result) $('decide-result').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const ok = await runDecision(async () => {
+      applySession(await decisionRequest(`/${session.session_id}/answer?option=${encodeURIComponent(option)}`, { method: 'POST' }));
+    }, '正在按你的条件挑选…');
+    if (ok && session.result) scrollToDecision();
   }
+
+  function requestNextDish() {
+    return decisionRequest(`/${session.session_id}/again`, { method: 'POST' });
+  }
+
   async function drawAgain() {
     if (!session) return;
-    const res = await apiFetch(`${api}/decisions/${session.session_id}/again`, { method: 'POST' });
-    session = await res.json();
-    renderDecision();
+    await runDecision(async () => applySession(await requestNextDish()), '正在换一道…');
   }
+
+  function scrollToDecision() {
+    (session?.result ? $('decide-result') : $('qbox')).scrollIntoView({ block: 'nearest' });
+  }
+
+  $('quick-decide').onclick = async () => {
+    if (decisionBusy) return;
+    showMode(document.querySelector('.mode[data-mode="decide"]'));
+    const ok = await runDecision(async () => {
+      if (session) {
+        // 偏好可能刚修改过，展示旧结果前先让后端重验。
+        await resumeDecision(session.session_id);
+      }
+      await ensureDecision();
+      if (!session.result && (!session.finished || session.can_draw)) {
+        applySession(await requestNextDish());
+      }
+    }, '正在替你决定…');
+    if (ok) scrollToDecision();
+  };
 
   /* ---------- 做饭 ---------- */
   const QUICK = ['番茄', '鸡蛋', '豆腐', '土豆', '青椒', '米饭', '面条', '鸡胸肉'];
@@ -2506,9 +2575,11 @@
     if (parts.length) $('empty').classList.remove('warn');
   }
   function buildTimes() {
-    $('times').innerHTML = TIMES.map(m => `<button class="time" type="button" data-min="${m}" aria-label="最多用时 ${m} 分钟" aria-pressed="${m === totalMinutes()}">${m} 分</button>`).join('');
+    $('times').innerHTML = TIMES.map(m => `<button class="time" type="button" data-min="${m}" aria-label="最多用时 ${m} 分钟" aria-pressed="false">${m} 分</button>`).join('');
+    $('preferred-time').onclick = () => { usePreferredTime = true; syncTimes(); };
     $('times').addEventListener('click', e => {
       const b = e.target.closest('.time'); if (!b) return;
+      usePreferredTime = false;
       const m = Number(b.dataset.min); hours = Math.floor(m / 60); minutes = m % 60; syncTimes();
     });
     $('custom-time').addEventListener('click', () => {
@@ -2517,14 +2588,16 @@
   }
   function syncTimes() {
     const total = totalMinutes();
-    document.querySelectorAll('.time').forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.min) === total)));
-    $('custom-time').textContent = TIMES.includes(total) ? '自定义' : `${total} 分`;
+    $('preferred-time').setAttribute('aria-pressed', String(usePreferredTime));
+    document.querySelectorAll('#times .time').forEach(b => b.setAttribute('aria-pressed', String(!usePreferredTime && Number(b.dataset.min) === total)));
+    $('custom-time').textContent = usePreferredTime || TIMES.includes(total) ? '自定义' : `${total} 分`;
   }
   function setupDialog() {
     for (let i = 0; i <= 4; i++) $('hours').add(new Option(String(i), String(i)));
     for (let i = 0; i < 60; i += 5) $('minutes').add(new Option(pad(i), String(i)));
     $('cancel-duration').onclick = () => $('duration-dialog').close();
     $('apply-duration').onclick = () => {
+      usePreferredTime = false;
       hours = Number($('hours').value); minutes = Number($('minutes').value);
       if (hours * 60 + minutes < 5) { hours = 0; minutes = 5; }
       syncTimes(); $('duration-dialog').close();
@@ -3147,7 +3220,9 @@
     syncCookOutputVisibility();
     try {
       const data = await requestRecommendation({
-        ingredients, available_minutes: totalMinutes(), condition: cond
+        ingredients,
+        ...(explicitCond === null ? {} : { condition: explicitCond }),
+        ...(usePreferredTime ? {} : { available_minutes: totalMinutes() })
       });
       renderRecipes(data);
       if (data.source === 'demo') setStatus('演示模式 · 配置模型后可用 AI 推荐');
@@ -3541,19 +3616,26 @@
   }
 
   /* ---------- 模式切换 ---------- */
+  function showMode(btn) {
+    if (cooking) exitCooking();
+    document.querySelectorAll('.mode').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+    const mode = btn.dataset.mode;
+    sessionStorage.setItem('fandazi-mode', mode);
+    ['decide', 'cook', 'log', 'learn'].forEach(name => { $(`panel-${name}`).hidden = name !== mode; });
+    syncCookOutputVisibility();
+  }
+
   document.querySelectorAll('.mode').forEach(btn => {
     btn.onclick = async () => {
-      if (cooking) exitCooking();
-      document.querySelectorAll('.mode').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
-      const mode = btn.dataset.mode;
-      sessionStorage.setItem('fandazi-mode', mode);
-      ['decide', 'cook', 'log', 'learn'].forEach(name => { $(`panel-${name}`).hidden = name !== mode; });
-      syncCookOutputVisibility();
-      if (mode === 'decide') {
-        const saved = sessionStorage.getItem('fandazi-decision');
-        if (!(saved && await resumeDecision(saved))) await startDecision('takeout');
+      showMode(btn);
+      if (btn.dataset.mode === 'decide' && !session && !decisionBusy) {
+        try {
+          await ensureDecision();
+        } catch (error) {
+          if (!decisionBusy) decisionStatus(error.message || '暂时连不上，稍后再试');
+        }
       }
-      if (mode === 'log') await loadWeek();
+      if (btn.dataset.mode === 'log') await loadWeek();
     };
   });
 
@@ -3634,10 +3716,10 @@
   document.querySelector('#panel-decide .card').appendChild(condRow);
   condRow.addEventListener('click', async e => {
     const b = e.target.closest('.cond'); if (!b) return;
-    cond = b.dataset.cond;
-    condRow.querySelectorAll('.cond').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
-    refreshGreeting();
-    await startDecision('takeout');
+    if (decisionBusy) return;
+    const previous = explicitCond;
+    explicitCond = b.dataset.cond;
+    if (!await startDecision(session?.mode || 'takeout', { locate: false })) explicitCond = previous;
   });
 
   $('ingredients').addEventListener('input', syncChips);

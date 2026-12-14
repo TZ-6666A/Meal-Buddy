@@ -6,7 +6,7 @@ import logging
 
 import httpx
 
-from app.services.decision import is_blocked, takeout_condition_allows
+from app.services.decision import blocked_tastes, dish_conflicts, is_blocked, takeout_condition_allows
 
 logger = logging.getLogger("fandazi.nearby")
 
@@ -178,10 +178,47 @@ def _fits(dish: str, answers: dict, place: dict | None = None) -> bool:
     return True
 
 
+def _blocked_place(dish: str, shop: str, place: dict, blocked: list[str]) -> bool:
+    tastes = blocked_tastes(blocked)
+    return (bool(tastes.intersection(place.get("tastes") or ()))
+            or ("spicy" in tastes and _hit(dish, SPICY))
+            or dish_conflicts(dish, blocked)
+            or bool(shop and is_blocked(shop, blocked)))
+
+
 def label_of(place: dict) -> str:
     if place.get("region"):
         return str(place["dish"])
     return f"附近{place['shop']}的{place['dish']}"
+
+
+def ranked_choices(places: list[dict], answers: dict, blocked: list[str],
+                   source: str = "all", condition: str = "",
+                   feedback_weights: dict[str, int] | None = None) -> dict[str, list[str]]:
+    """符合当前会话的本地菜，按原有顺序去重，保留可解释的理由。"""
+    candidates = [place for place in places
+                  if source == "all" or place.get("source", "nearby") == source]
+    if feedback_weights:
+        candidates.sort(key=lambda place: -feedback_weights.get(label_of(place), 0))
+    choices = {}
+    for place in candidates:
+        dish = str(place.get("dish") or "")
+        shop = str(place.get("shop") or "")
+        if (not dish or not _fits(dish, answers, place)
+                or not takeout_condition_allows(dish, condition)
+                or _blocked_place(dish, shop, place, blocked)):
+            continue
+        label = label_of(place)
+        region = place.get("region")
+        if region:
+            origin = f"{region}当地人常吃" if place.get("source") == "ai-city" else f"来自{region}本地菜库"
+            reasons = [origin, "符合你选择的口味"]
+        else:
+            meters = place.get("meters")
+            distance = f"约 {meters} 米" if isinstance(meters, int) and meters < 90000 else "附近"
+            reasons = [distance, f"{shop}的招牌菜"]
+        choices.setdefault(label, reasons)
+    return choices
 
 
 def choose(places: list[dict], answers: dict, blocked: list[str], drawn: list[str],
@@ -189,69 +226,15 @@ def choose(places: list[dict], answers: dict, blocked: list[str], drawn: list[st
            feedback_weights: dict[str, int] | None = None) -> dict | None:
     """返回最近的一道符合口味和忌口的招牌菜。没有就返回 None。"""
     skipped = set(drawn or [])
-    candidates = [
-        place for place in places
-        if source == "all" or place.get("source", "nearby") == source
-    ]
-    if feedback_weights:
-        candidates.sort(key=lambda place: -feedback_weights.get(label_of(place), 0))
-    for place in candidates:
-        if source != "all" and place.get("source", "nearby") != source:
-            continue
-        dish = str(place.get("dish") or "")
-        shop = str(place.get("shop") or "")
-        if (not dish or not _fits(dish, answers, place)
-                or not takeout_condition_allows(dish, condition)):
-            continue
-        if is_blocked(dish, blocked) or (shop and is_blocked(shop, blocked)):
-            continue
-        label = label_of(place)
-        if label in skipped:
-            continue
-        region = place.get("region")
-        if region:
-            if place.get("source") == "ai-city":
-                reasons = [f"{region}当地人常吃", "符合你选择的口味"]
-            else:
-                reasons = [f"来自{region}本地菜库", "符合你选择的口味"]
-            return {
-                "choice": label,
-                "reasons": reasons,
-            }
-        meters = place.get("meters")
-        distance = f"约 {meters} 米" if isinstance(meters, int) and meters < 90000 else "附近"
-        return {
-            "choice": label,
-            "reasons": [distance, f"{shop}的招牌菜"],
-        }
+    for name, reasons in ranked_choices(places, answers, blocked, source, condition, feedback_weights).items():
+        if name not in skipped:
+            return {"choice": name, "reasons": reasons}
     return None
 
 
 def alternatives(places: list[dict], answers: dict, blocked: list[str],
                  drawn: list[str], limit: int = 3, source: str = "all",
                  condition: str = "", feedback_weights: dict[str, int] | None = None) -> list[str]:
-    names: list[str] = []
     skipped = set(drawn or [])
-    candidates = [
-        place for place in places
-        if source == "all" or place.get("source", "nearby") == source
-    ]
-    if feedback_weights:
-        candidates.sort(key=lambda place: -feedback_weights.get(label_of(place), 0))
-    for place in candidates:
-        if source != "all" and place.get("source", "nearby") != source:
-            continue
-        dish = str(place.get("dish") or "")
-        shop = str(place.get("shop") or "")
-        if (not dish or not _fits(dish, answers, place)
-                or not takeout_condition_allows(dish, condition)):
-            continue
-        if is_blocked(dish, blocked) or (shop and is_blocked(shop, blocked)):
-            continue
-        label = label_of(place)
-        if label in skipped or label in names:
-            continue
-        names.append(label)
-        if len(names) >= limit:
-            break
-    return names
+    choices = ranked_choices(places, answers, blocked, source, condition, feedback_weights)
+    return [name for name in choices if name not in skipped][:limit]
