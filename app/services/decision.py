@@ -92,7 +92,7 @@ BLOCK_ALIASES: dict[str, tuple[str, ...]] = {
     "鱼": ("鱼", "鲈鱼", "三文鱼", "鱼头", "鱼片", "鱼丸"),
     "虾": ("虾", "虾仁", "虾滑"),
     "海鲜": ("海鲜", "虾", "蟹", "贝", "蛤", "鱿鱼", "生蚝", "蚝油", "三文鱼", "鲈鱼", "鱼"),
-    "辣": ("辣", "麻辣", "香辣", "酸辣", "水煮", "剁椒", "泡椒", "椒麻", "藤椒"),
+    "辣": ("辣", "麻辣", "香辣", "酸辣", "水煮", "剁椒", "泡椒", "椒麻", "藤椒", "小米椒", "朝天椒", "郫县豆瓣"),
     "香菜": ("香菜", "芫荽"),
     "花生": ("花生", "花生米", "花生酱"),
     "鸡蛋": ("鸡蛋", "蛋", "炒蛋", "蒸蛋", "蛋花", "蛋饺", "卤蛋", "煎蛋", "蛋饼", "滑蛋", "蛋包"),
@@ -445,6 +445,13 @@ BLOCKED_TASTES: dict[str, set[str]] = {
     "甜": {"sweet"}, "糖": {"sweet"},
     "油腻": {"sweet"}, "油": set(),
 }
+# 这些常见做法可能用青椒、泡椒、豆瓣酱或干辣椒，忌辣时保守排除。
+SPICY_COOK_DISHES = {
+    "青椒肉丝", "手撕包菜", "酸辣土豆丝", "凉拌黄瓜", "凉拌木耳", "凉拌海带丝",
+    "麻婆豆腐", "家常豆腐", "蚂蚁上树", "干煸豆角", "干锅花菜", "鱼香茄子",
+    "宫保鸡丁", "回锅肉", "水煮肉片", "剁椒蒸鱼", "酸辣汤", "酸菜鱼",
+}
+
 STAPLE_LABEL = {"rice": "米饭", "noodle": "面食", "nocarb": "不要主食", "any": "主食随意"}
 HEAVY_LABEL = {"heavy": "丰盛一点", "simple": "简单一份"}
 TIME_LABEL = {"15": "15 分钟内", "30": "半小时", "60": "一小时以上"}
@@ -490,6 +497,21 @@ def is_blocked(name: str, blocked: list[str] | None) -> bool:
         return False
     texts = (name, *ingredient_evidence(name))
     return any(word in text for word in banned for text in texts)
+
+
+def blocked_tastes(blocked: list[str] | None) -> set[str]:
+    return {taste for word in blocked or [] for taste in BLOCKED_TASTES.get(word.strip(), ())}
+
+
+def dish_conflicts(name: str, blocked: list[str] | None) -> bool:
+    """检查菜名/配料与菜库已有的口味证据，不把未知做法视作确认无禁项。"""
+    if is_blocked(name, blocked):
+        return True
+    tastes = blocked_tastes(blocked)
+    if not tastes:
+        return False
+    return ("spicy" in tastes and any(dish in name for dish in SPICY_COOK_DISHES)
+            or any(dish in name and tags & tastes for dish, tags, *_ in DISHES))
 
 
 def condition_conflicts(name: str, condition: str,
@@ -561,9 +583,7 @@ def ranked(mode: str, answers: dict[str, str], condition: str,
     """返回 (菜名, 分数) 降序列表。忌口和近期记录在这里统一过滤。"""
     banned = expand_blocked(blocked)
     skip = exclude or set()
-    banned_tastes: set[str] = set()
-    for word in blocked or []:
-        banned_tastes |= BLOCKED_TASTES.get((word or "").strip(), set())
+    banned_tastes = blocked_tastes(blocked)
     result: list[tuple[str, int]] = []
 
     if mode == "cook":
@@ -574,6 +594,7 @@ def ranked(mode: str, answers: dict[str, str], condition: str,
             if need > minutes or name in skip:
                 continue
             if (is_blocked(name, banned) or is_recent(name, recent)
+                    or ("spicy" in banned_tastes and name in SPICY_COOK_DISHES)
                     or condition_conflicts(name, condition)):
                 continue
             score = 3 if style and style in styles else 0
@@ -601,6 +622,13 @@ def ranked(mode: str, answers: dict[str, str], condition: str,
         result.append((name, score))
     result.sort(key=lambda item: (-item[1], item[0]))
     return result
+
+
+def ranked_cook_options(minutes: int | None, condition: str,
+                        blocked: list[str] | None = None) -> list[tuple[str, int]]:
+    answers = {"time": str(minutes)} if minutes is not None else {}
+    times = {name: need for name, _, need, _ in COOK_DISHES}
+    return [(name, times[name]) for name, _ in ranked("cook", answers, condition, blocked)]
 
 
 def candidates(mode: str, answers: dict[str, str], condition: str,

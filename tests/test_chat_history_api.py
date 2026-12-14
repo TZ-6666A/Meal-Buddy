@@ -22,7 +22,7 @@ def test_chat_history_returns_role_content_and_chronological_order(client, dev_u
 def test_chat_context_keeps_six_recent_messages_and_summarizes_older(client, dev_user_id, monkeypatch):
     captured = {}
 
-    async def fake_chat(message, notes, history=None, earlier_summary=""):
+    async def fake_chat(message, notes, history=None, earlier_summary="", constraints=None):
         captured["history"] = history
         captured["summary"] = earlier_summary
         captured["model_messages"] = build_chat_messages(
